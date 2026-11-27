@@ -190,5 +190,94 @@ const { createEmailCampaignEngine } = require('../apps/emails/core/email-campaig
 
   assert.throws(()=>tenantEngine.create({name:'Wrong org',organizationId:'org_a',senderIds:['sender_b'],recipients:[{email:'z@example.com'}],messages:[{text:'x'}]}),/does not belong/);
 
+  // Deliverability deferrals happen before SMTP. They must keep the job pending,
+  // not consume the job's single attempt, and must honor the returned retry time.
+  const deferredDir = fs.mkdtempSync(path.join(os.tmpdir(), 'email-campaign-deferred-'));
+  let deferralCalls = 0;
+  let allowDelivery = false;
+  const deferredService = { send: async () => {
+    deferralCalls++;
+    if (!allowDelivery) {
+      const error = new Error('Global hard-bounce rate reached 8.00%');
+      error.code = 'DELIVERABILITY_CIRCUIT_OPEN';
+      error.retryAfterMs = 120000;
+      error.permanent = false;
+      throw error;
+    }
+    return { guid: 'accepted-' + deferralCalls };
+  }};
+  const deferredEngine = createEmailCampaignEngine({ emailService: deferredService, baseDir: deferredDir });
+  const deferredCampaign = deferredEngine.create({
+    name:'Defer then resume',from:'sender@example.com',
+    recipients:[{email:'retry1@example.com'},{email:'retry2@example.com'}],
+    messages:[{subject:'Safe',text:'Hello'}],startAt:'now',pacing:{mode:'fixed',intervalSeconds:0}
+  });
+  deferredEngine.start(deferredCampaign.id);
+  await deferredEngine.tick();
+  let deferred = deferredEngine.get(deferredCampaign.id);
+  assert.equal(deferred.status, 'running');
+  assert.equal(deferred.stats.pending, 2);
+  assert.equal(deferred.stats.failed, 0);
+  assert.equal(deferred.queue[0].attempts, 0);
+  assert.equal(deferred.queue[0].lastDeferredCode, 'DELIVERABILITY_CIRCUIT_OPEN');
+  assert(Date.parse(deferred.nextSendAt) > Date.now() + 110000);
+  await deferredEngine.tick();
+  assert.equal(deferralCalls, 1, 'a deferred job must not be attempted every tick');
+
+  // A restart conservatively pauses campaigns, but preserves deferred jobs.
+  const reloaded = createEmailCampaignEngine({ emailService: deferredService, baseDir: deferredDir });
+  assert.equal(reloaded.get(deferredCampaign.id).status, 'paused');
+  assert.equal(reloaded.get(deferredCampaign.id).stats.pending, 2);
+  assert.equal(reloaded.get(deferredCampaign.id).stats.unknown, 0);
+  allowDelivery = true;
+  reloaded.resume(deferredCampaign.id);
+  await reloaded.tick();
+  await reloaded.tick();
+  const completedRetry = reloaded.get(deferredCampaign.id);
+  assert.equal(completedRetry.stats.sent, 2);
+  assert.equal(completedRetry.stats.failed, 0);
+  assert.equal(deferralCalls, 3, 'each recipient is sent exactly once after release');
+
+  // Provider rate limits are also deferred, while permanent suppressions and
+  // ambiguous network errors are never blindly requeued.
+  for (const [code, retry, permanent, expected] of [
+    ['DELIVERABILITY_PROVIDER_HOURLY_LIMIT', 3600000, false, 'pending'],
+    ['DELIVERABILITY_SUPPRESSED', 0, true, 'failed'],
+    ['ETIMEDOUT', 0, false, 'failed'],
+  ]) {
+    const service = { send: async () => {
+      const error = new Error(code);
+      error.code = code; error.retryAfterMs = retry; error.permanent = permanent;
+      throw error;
+    }};
+    const unitEngine = createEmailCampaignEngine({ emailService: service, baseDir: fs.mkdtempSync(path.join(os.tmpdir(), 'email-campaign-classify-')) });
+    const campaign = unitEngine.create({name:code,from:'sender@example.com',recipients:['recipient@example.com'],messages:[{text:'Body'}]});
+    unitEngine.start(campaign.id);
+    await unitEngine.tick();
+    assert.equal(unitEngine.get(campaign.id).queue[0].status, expected, code);
+  }
+
+  // Only exact legacy preflight failures can be explicitly recovered. A 554
+  // rejection and an already-sent job must remain untouched.
+  const history = reloaded.create({name:'Historic preflight blocks',from:'sender@example.com',recipients:['preflight@example.com','rejected@example.com','sent@example.com'],messages:[{text:'Body'}]});
+  reloaded.start(history.id); reloaded.pause(history.id);
+  const old = reloaded._read(history.id);
+  old.queue[0].status = 'failed'; old.queue[0].attempts = 1; old.queue[0].error = 'Global hard-bounce rate reached 8.00%';
+  old.queue[1].status = 'failed'; old.queue[1].attempts = 1; old.queue[1].error = 'All recipients rejected by mx.example.com [554]';
+  old.queue[2].status = 'sent'; old.queue[2].attempts = 1; old.queue[2].guid = 'real-guid';
+  reloaded._recount(old); reloaded._save(old);
+  const preview = reloaded.recoverPreflightFailures(history.id, { dryRun: true });
+  assert.equal(preview.recovered, 1);
+  assert.equal(reloaded.get(history.id).stats.failed, 2, 'preview must not modify a campaign');
+  const recovered = reloaded.recoverPreflightFailures(history.id);
+  assert.equal(recovered.recovered, 1);
+  assert.equal(recovered.stats.pending, 1);
+  assert.equal(recovered.stats.failed, 1);
+  assert.equal(recovered.stats.sent, 1);
+  assert.equal(reloaded.get(history.id).queue[0].attempts, 0);
+  assert.equal(reloaded.recoverPreflightFailures(history.id).recovered, 0, 'recovery must be idempotent');
+  reloaded.resume(history.id);
+  assert.throws(() => reloaded.recoverPreflightFailures(history.id), /Pause the campaign/);
+
   console.log('email-campaign-engine tests passed');
 })().catch(e => { console.error(e); process.exit(1); });

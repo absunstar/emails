@@ -92,6 +92,22 @@ function nextDelayMs(campaign) {
     }
     return Math.max(0, Number(p.intervalSeconds || 0) * 1000);
 }
+function isDeferredDeliverabilityError(error) {
+    if (!error || error.permanent === true || error.deliverability?.permanent === true) return false;
+    const code = String(error.code || error.deliverability?.code || '');
+    const retryAfterMs = Number(error.retryAfterMs || error.deliverability?.retryAfterMs || 0);
+    // These decisions happen in preflight, before SMTP is attempted. Other transport
+    // errors must not be retried automatically because delivery may be uncertain.
+    return code.startsWith('DELIVERABILITY_') && Number.isFinite(retryAfterMs) && retryAfterMs > 0;
+}
+function isRecoverablePreflightFailure(item) {
+    if (!item || item.status !== 'failed' || Number(item.attempts || 0) !== 1) return false;
+    const reason = String(item.error || '');
+    // Older campaign records stored only the human-readable preflight reason,
+    // not its machine-readable error code. Keep the legacy recovery whitelist narrow.
+    return /^(?:Global|Provider [a-z0-9_-]+) (?:hard-bounce|complaint|failure) rate reached \d+(?:\.\d+)?%$/i.test(reason)
+        || /^Provider hourly limit reached for [a-z0-9_-]+$/i.test(reason);
+}
 function publicCampaign(c, detail) {
     const out = clone(c);
     if (!detail) {
@@ -114,7 +130,7 @@ class EmailCampaignEngine {
         this.timer = null;
         this.busy = false;
         ensureDir(this.dir);
-        this._recover();
+        if (options.recoverOnStart !== false) this._recover();
     }
     _path(cid) {
         const safe = String(cid || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -255,6 +271,25 @@ class EmailCampaignEngine {
     pause(cid) { const c=this._read(cid); if(!c) throw new Error('Campaign not found'); if(!['running','scheduled'].includes(c.status)) return publicCampaign(c,true); c.status='paused'; c.pauseReason='Paused by user'; c.events.push({at:new Date().toISOString(),type:'pause',message:'Campaign paused'}); return publicCampaign(this._save(c),true); }
     resume(cid) { const c=this._read(cid); if(!c) throw new Error('Campaign not found'); if(c.status!=='paused') throw new Error('Campaign is not paused'); c.status='running'; c.nextSendAt=new Date().toISOString(); c.pauseReason=''; c.events.push({at:new Date().toISOString(),type:'resume',message:'Campaign resumed'}); return publicCampaign(this._save(c),true); }
     stop(cid) { const c=this._read(cid); if(!c) throw new Error('Campaign not found'); if(['completed','stopped'].includes(c.status)) return publicCampaign(c,true); c.status='stopped'; c.completedAt=new Date().toISOString(); c.events.push({at:c.completedAt,type:'stop',message:'Campaign stopped'}); return publicCampaign(this._save(c),true); }
+    recoverPreflightFailures(cid, options = {}) {
+        const c = this._read(cid); if (!c) throw new Error('Campaign not found');
+        if (c.status !== 'paused') throw new Error('Pause the campaign before recovering preflight failures');
+        const matches = (c.queue || []).filter(isRecoverablePreflightFailure);
+        if (options.dryRun === true || !matches.length) return { id: c.id, dryRun: options.dryRun === true, recovered: matches.length, stats: clone(c.stats) };
+        const at = new Date().toISOString();
+        for (const item of matches) {
+            item.status = 'pending';
+            item.attempts = 0;
+            item.error = '';
+            delete item.startedAt;
+            delete item.finishedAt;
+            item.preflightRecoveredAt = at;
+        }
+        this._recount(c);
+        c.events.push({ at, type: 'recover_preflight', message: matches.length + ' never-attempted preflight-blocked jobs restored to pending' });
+        this._save(c);
+        return { id: c.id, dryRun: false, recovered: matches.length, stats: clone(c.stats) };
+    }
     remove(cid) { const c=this._read(cid); if(!c) throw new Error('Campaign not found'); if(['running','scheduled'].includes(c.status)) throw new Error('Stop the campaign before deleting'); fs.rmSync(this._path(cid),{force:true}); return {id:cid,deleted:true}; }
     report(cid) {
         const c = this.get(cid);
@@ -271,6 +306,7 @@ class EmailCampaignEngine {
         item.status = 'sending'; item.attempts = Number(item.attempts || 0) + 1; item.startedAt = new Date().toISOString();
         this._recount(c); this._save(c);
         const vars = Object.assign({}, item.variables || {}, { email: item.recipient, campaign: { id: c.id, name: c.name } });
+        let deferred = null;
         try {
             let sendFrom = c.from;
             if (this.tenantRegistry && Array.isArray(c.senderIds) && c.senderIds.length) {
@@ -289,10 +325,25 @@ class EmailCampaignEngine {
             });
             item.status = 'sent'; item.guid = result?.guid || ''; item.error = ''; item.finishedAt = new Date().toISOString();
         } catch (error) {
-            item.status = 'failed'; item.error = error?.message || String(error); item.finishedAt = new Date().toISOString();
+            if (isDeferredDeliverabilityError(error)) {
+                const retryAfterMs = Math.max(1000, Number(error.retryAfterMs || error.deliverability?.retryAfterMs));
+                deferred = { code: String(error.code || error.deliverability?.code), retryAfterMs, at: new Date().toISOString() };
+                item.status = 'pending';
+                item.attempts = Math.max(0, Number(item.attempts || 1) - 1);
+                item.error = '';
+                delete item.startedAt;
+                delete item.finishedAt;
+                item.lastDeferredAt = deferred.at;
+                item.lastDeferredCode = deferred.code;
+            } else {
+                item.status = 'failed'; item.error = error?.message || String(error); item.finishedAt = new Date().toISOString();
+            }
         }
         this._recount(c);
-        if (!c.stats.pending) {
+        if (deferred) {
+            c.nextSendAt = new Date(Date.now() + deferred.retryAfterMs).toISOString();
+            c.lastDeferral = deferred;
+        } else if (!c.stats.pending) {
             c.status = 'completed'; c.completedAt = new Date().toISOString();
             c.events.push({ at: c.completedAt, type: 'complete', message: 'Campaign completed' });
         } else c.nextSendAt = new Date(Date.now() + nextDelayMs(c)).toISOString();

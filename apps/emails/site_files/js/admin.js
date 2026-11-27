@@ -37,6 +37,7 @@
         suppressions: [],
         health: null,
         operations: null,
+        senderVolume: null,
         operationsConfig: null,
         operationsCleanupPreview: null,
         instanceConfig: null,
@@ -1226,6 +1227,50 @@
         });
     }
 
+    function renderSenderVolume() {
+        const volume = state.senderVolume;
+        const metrics = q('[data-sender-volume-metrics]');
+        const reviewsHost = q('[data-sender-volume-reviews]');
+        const topHost = q('[data-sender-volume-top]');
+        if (!volume) {
+            if (metrics) metrics.innerHTML = '<div>Monitoring data is unavailable.</div>';
+            return;
+        }
+        if (metrics) {
+            const entries = [
+                ['Cairo day', volume.day || '—'],
+                ['Review threshold', (Number(volume.threshold || 5000) + 1).toLocaleString() + ' messages'],
+                ['Pending reviews', Number(volume.pendingReview || 0).toLocaleString()],
+                ['Waiting notification', Number(volume.pendingNotifications || 0).toLocaleString()],
+                ['Enforcement', 'Review only — no blocking'],
+            ];
+            metrics.innerHTML = entries.map(([label, value]) => '<div class="mail-ops-metric"><small>' + escape(label) + '</small><strong>' + escape(value) + '</strong></div>').join('');
+        }
+        const reviews = volume.reviews || [];
+        if (reviewsHost) reviewsHost.innerHTML = reviews.length ? reviews.map(item => {
+            const button = item.status === 'pending_review'
+                ? '<button class="sb-btn sb-btn-ghost" type="button" data-admin-action="sender-review" data-review-id="' + escape(item.id) + '" data-review-state="reviewed">Mark reviewed</button>'
+                : '<button class="sb-btn sb-btn-ghost" type="button" data-admin-action="sender-review" data-review-id="' + escape(item.id) + '" data-review-state="pending_review">Reopen</button>';
+            return '<tr><td>' + escape(item.date) + '</td><td><strong>' + escape(item.type) + '</strong> ' + escape(item.value) + '</td><td>' + Number(item.count || 0).toLocaleString() + '</td><td>' + escape(item.status) + '</td><td>' + escape(dateTime(item.firstDetectedAt)) + '</td><td>' + button + '</td></tr>';
+        }).join('') : '<tr><td colspan="6">No sources have exceeded 5,000 accepted emails/day.</td></tr>';
+        const top = [...(volume.topDomains || []).map(x => ({ ...x, type: 'Domain' })), ...(volume.topIps || []).map(x => ({ ...x, type: 'IP' }))];
+        if (topHost) topHost.innerHTML = top.length ? top.slice(0, 40).map(item => '<tr><td>' + escape(item.type) + '</td><td>' + escape(item.value) + '</td><td>' + Number(item.count || 0).toLocaleString() + '</td></tr>').join('') : '<tr><td colspan="3">No recent SMTP message volume recorded.</td></tr>';
+    }
+
+    async function updateSenderReview(id, status, button) {
+        if (!requireInstanceWideWorkspace('Sender-volume review')) return;
+        setBusy(button, true);
+        try {
+            await post('/api/emails/admin/operations/sender-volume/review', { id, status });
+            const response = await post('/api/emails/admin/operations/sender-volume', {});
+            state.senderVolume = response.result || null;
+            renderSenderVolume();
+            toast(status === 'reviewed' ? 'Source marked as reviewed, without blocking.' : 'Source returned to review queue.', 'success', 'Review updated');
+        } catch (error) {
+            toast(error.message || 'Review update failed.', 'error', 'Review unavailable');
+        } finally { setBusy(button, false); }
+    }
+
     function renderOperations() {
         const status = state.operations;
         if (!status) return;
@@ -1279,9 +1324,12 @@
     async function loadOperations(options) {
         const response = await post('/api/emails/admin/operations/status', {});
         const backups = await post('/api/emails/admin/operations/backups/list', {});
+        const senderVolume = await post('/api/emails/admin/operations/sender-volume', {});
         state.operations = response.status || null;
         if (state.operations) state.operations.backupItems = backups.result?.backups || [];
+        state.senderVolume = senderVolume.result || null;
         renderOperations();
+        renderSenderVolume();
         renderCleanupPreview();
         if (!options?.silent) toast('Backup and storage status refreshed.', 'success', 'Operations updated', { duration: 1500 });
     }
@@ -2050,6 +2098,7 @@
         if (action === 'feedback-report') return reportFeedback(button);
         if (action === 'open-operations') return openOperations(button);
         if (action === 'operations-refresh') return loadOperations();
+        if (action === 'sender-review') return updateSenderReview(button.dataset.reviewId, button.dataset.reviewState, button);
         if (action === 'operations-save') return saveOperationsConfig(button);
         if (action === 'operations-maintenance') return runOperationsMaintenance(button);
         if (action === 'backup-create') return createOperationsBackup(button);

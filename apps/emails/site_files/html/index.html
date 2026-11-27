@@ -523,6 +523,12 @@
                 <div class="mail-ops-table-wrap"><table class="mail-ops-table"><thead><tr><th>Date</th><th>Reason</th><th>Files</th><th>Size</th><th>Actions</th></tr></thead><tbody data-operations-backups></tbody></table></div>
                 <div class="mail-ops-section-head" style="margin-top:16px"><div><h3>Storage history</h3><p>Recent maintenance samples make disk growth and quota pressure visible before it becomes an outage.</p></div></div>
                 <div class="mail-ops-table-wrap"><table class="mail-ops-table"><thead><tr><th>Date</th><th>Status</th><th>Managed</th><th>Quota</th><th>Disk free</th><th>Messages</th><th>Backups</th></tr></thead><tbody data-operations-history></tbody></table></div>
+                <div class="mail-ops-section-head" style="margin-top:16px"><div><h3>Sender volume — review only</h3><p>Per sender domain (including subdomains) and SMTP peer IP, using Africa/Cairo calendar days. More than 5,000 accepted emails/day queues a review and sends an operational alert. It never blocks mail.</p></div><button class="sb-btn sb-btn-ghost" type="button" data-admin-action="operations-refresh">Refresh</button></div>
+                <div class="mail-ops-metrics" data-sender-volume-metrics></div>
+                <div class="mail-ops-section-head"><div><h4>Pending and historical reviews</h4><p>Items remain listed until explicitly marked reviewed. Notifications are tracked separately.</p></div></div>
+                <div class="mail-ops-table-wrap"><table class="mail-ops-table"><thead><tr><th>Day (Cairo)</th><th>Source</th><th>Messages at threshold</th><th>State</th><th>Detected</th><th>Action</th></tr></thead><tbody data-sender-volume-reviews></tbody></table></div>
+                <div class="mail-ops-section-head"><div><h4>Top senders today</h4></div></div>
+                <div class="mail-ops-table-wrap"><table class="mail-ops-table"><thead><tr><th>Type</th><th>Domain / IP</th><th>Messages</th></tr></thead><tbody data-sender-volume-top></tbody></table></div>
                 <div class="mail-ops-section-head" style="margin-top:16px"><div><h3>Operational alerts</h3><p>Backup, restore, cleanup and disk-pressure events retained by the service. Set <code>EMAIL_OPS_ALERT_WEBHOOK</code> to forward alerts externally.</p></div></div>
                 <div class="mail-ops-table-wrap"><table class="mail-ops-table"><thead><tr><th>Date</th><th>Level</th><th>Type</th><th>Message</th><th>Details</th></tr></thead><tbody data-operations-alerts></tbody></table></div>
             </div>

@@ -2519,6 +2519,33 @@ module.exports = function init(site) {
         }
     });
 
+    onPost('/api/emails/admin/operations/sender-volume', async (req, res) => {
+        if (!admin(req)) return adminDenied(res);
+        if (rejectOrganizationScopeForInstance(req, res, 'Sender-volume review')) return;
+        try {
+            if (!site.emailSenderVolumeMonitor) throw new Error('Sender-volume monitor is unavailable.');
+            res.json({ done: true, result: site.emailSenderVolumeMonitor.status(body(req) || {}) });
+        } catch (error) { res.json({ done: false, error: error?.message || String(error) }); }
+    });
+
+    onPost('/api/emails/admin/operations/sender-volume/review', async (req, res) => {
+        if (!admin(req)) return adminDenied(res);
+        if (rejectOrganizationScopeForInstance(req, res, 'Sender-volume review')) return;
+        try {
+            const args = body(req) || {};
+            const item = site.emailSenderVolumeMonitor?.setReviewStatus(String(args.id || ''), String(args.status || 'reviewed'));
+            if (!item) throw new Error('Review item not found');
+            res.json({ done: true, item });
+        } catch (error) { res.json({ done: false, error: error?.message || String(error) }); }
+    });
+
+    onPost('/api/emails/admin/operations/sender-volume/mark-notified', async (req, res) => {
+        if (!admin(req)) return adminDenied(res);
+        if (rejectOrganizationScopeForInstance(req, res, 'Sender-volume notifications')) return;
+        try { res.json({ done: true, result: site.emailSenderVolumeMonitor.markNotified((body(req) || {}).ids || []) }); }
+        catch (error) { res.json({ done: false, error: error?.message || String(error) }); }
+    });
+
     onPost('/api/emails/admin/operations/status', async (req, res) => {
         if (!admin(req)) return adminDenied(res);
         if (rejectOrganizationScopeForInstance(req, res, 'Backup & Storage')) return;

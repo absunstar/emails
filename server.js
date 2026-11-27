@@ -22,6 +22,7 @@ const { createEmailDeliverabilityEngine } = require('./apps/emails/core/delivera
 const { createEmailRuntimeMonitor } = require('./apps/emails/core/runtime-monitor');
 const { createEmailBackupStorageManager } = require('./apps/emails/core/backup-storage-manager');
 const { createEmailUnsubscribeService } = require('./apps/emails/core/unsubscribe-service');
+const { SenderVolumeMonitor } = require('./apps/emails/core/sender-volume-monitor');
 const { startEmailMcpServer } = require('./apps/emails/mcp-server');
 
 const core = require('./vendor/social-browser-core');
@@ -161,6 +162,30 @@ site.emailOperationsManager = createEmailBackupStorageManager({
     alertWebhook: process.env.EMAIL_OPS_ALERT_WEBHOOK || '',
     logger: (message) => site.log(message),
 });
+
+// Monitoring only: a sender is queued for review when daily accepted volume
+// EXCEEDS 5,000 by registrable sender domain or SMTP peer IP. Never block.
+site.emailSenderVolumeMonitor = new SenderVolumeMonitor({
+    dir: path.join(site.cwd, 'localStorage', 'email-sender-volume'),
+    threshold: 5000,
+    onReview: (item) => {
+        const type = 'sender_volume_review_' + item.type + '_' + require('crypto').createHash('sha256').update(item.id).digest('hex').slice(0, 12);
+        const message = 'Inbound sender ' + item.type + ' exceeded 5,000 accepted emails per Cairo day: ' + item.value + ' (' + item.count + ' messages)';
+        site.emailOperationsManager._alert('warning', type, message, {
+            sourceType: item.type, source: item.value, count: item.count,
+            threshold: 5000, day: item.date, reviewId: item.id,
+            action: 'review_only', blocked: false,
+        });
+        site.log('[sender-volume-review] ' + message + ' — queued for review, not blocked.');
+    },
+});
+try {
+    const initialized = site.emailSenderVolumeMonitor.seedFromStoredMessages(site.emailService.store.messageValues());
+    if (initialized.seeded) site.log('[sender-volume-monitor] Initial daily sender-domain counts loaded: ' + JSON.stringify(initialized));
+} catch (error) {
+    site.emailRuntimeMonitor.error('sender-volume-monitor', error);
+    site.log('[sender-volume-monitor] Failed to seed historical sender counts: ' + (error?.message || error));
+}
 
 for (const publicFile of ['robots.txt', 'sitemap.xml', 'app-ads.txt']) {
     site.get('/' + publicFile, (req, res) => {
@@ -354,6 +379,16 @@ const smtpServer = new SMTPServer({
                         content: item.content,
                     })),
                 });
+                // Count only accepted, stored SMTP DATA messages, not rejected/ignored attempts.
+                // Monitoring failures must not turn successfully delivered mail into SMTP errors.
+                try {
+                    site.emailSenderVolumeMonitor.record({
+                        from: headerFrom || session?.envelope?.mailFrom?.address || from,
+                        ip: remoteIp(session),
+                    });
+                } catch (error) {
+                    site.emailRuntimeMonitor.error('sender-volume-monitor', error);
+                }
             })
             .then(() => {
                 parserSettled = true;
@@ -448,6 +483,7 @@ site.static('/html', path.join(site.dir, 'html'));
 require('./apps/emails/app')(site);
 
 site.onShutdown(async () => {
+    try { site.emailSenderVolumeMonitor?.close?.(); } catch (error) { site.emailRuntimeMonitor.error('sender-volume-monitor', error); }
     try { await site.emailMcpServer?.close?.(); } catch (_) {}
     try { await site.emailScheduler?.stop?.(); } catch (_) {}
     try { await site.emailCampaignEngine?.stopEngine?.(); } catch (_) {}

@@ -187,7 +187,11 @@ function defaultState() {
 }
 
 function classifyFailure(error) {
-    const text = String(error?.message || error || '').toLowerCase();
+    const text = [error?.message || error || '', error?.response || '', ...(Array.isArray(error?.rejected) ? error.rejected.map((item) => item?.response || '') : [])].join(' ').toLowerCase();
+    // SMTP 5.7.x is a sender/content/policy rejection, not proof that the
+    // recipient address is invalid. Count the failed send without suppressing
+    // the address as a hard bounce. The failure-rate circuit still applies.
+    if (/\b5\.7\.\d+\b|\b(?:policy rejection|policy violation|spam rejected|rejected as spam|blocked by policy)\b/.test(text)) return 'failure';
     if (/\b(?:550|551|552|553|554)\b|\b5\.\d\.\d\b|user unknown|no such user|recipient address rejected|mailbox unavailable|unknown recipient|does not exist/.test(text)) return 'hard_bounce';
     if (/\b(?:421|450|451|452)\b|\b4\.\d\.\d\b|temporar|try again|greylist|rate limit|too many/.test(text)) return 'soft_bounce';
     return 'failure';
@@ -507,10 +511,28 @@ class EmailDeliverabilityEngine {
     }
 
     recordFailure(recipients, error) {
+        const list = normalizeEmails(recipients);
+        const rejected = Array.isArray(error?.rejected) ? error.rejected : [];
+        const byRecipient = new Map(rejected.map((item) => [normalizeEmail(item?.recipient), item]));
+        // A multi-recipient RCPT rejection can contain both nonexistent
+        // addresses and policy blocks. Attribute each response to its actual
+        // recipient rather than suppressing everyone based on one error.
+        if (list.length > 1 && byRecipient.size === list.length && list.every((email) => byRecipient.has(email))) {
+            const results = [];
+            for (const email of list) {
+                const rejection = byRecipient.get(email);
+                const reason = String(rejection?.response || rejection?.code || error?.message || '').slice(0, 1000);
+                const type = classifyFailure(new Error(reason));
+                this._recordResult([email], type);
+                if (type === 'hard_bounce') this.addSuppression(email, 'hard_bounce', reason, 'transport');
+                results.push({ email, type });
+            }
+            return { recorded: true, type: new Set(results.map((result) => result.type)).size === 1 ? results[0].type : 'mixed', results };
+        }
         const type = classifyFailure(error);
-        this._recordResult(recipients, type);
+        this._recordResult(list, type);
         if (type === 'hard_bounce') {
-            for (const email of normalizeEmails(recipients)) this.addSuppression(email, 'hard_bounce', String(error?.message || error || '').slice(0, 1000), 'transport');
+            for (const email of list) this.addSuppression(email, 'hard_bounce', String(error?.message || error || '').slice(0, 1000), 'transport');
         }
         return { recorded: true, type };
     }
@@ -561,8 +583,12 @@ class EmailDeliverabilityEngine {
         }
         if (!/(mailer-daemon|postmaster)/.test(from) && !/(delivery status notification|undeliver|returned mail|mail delivery failed|delivery failure)/.test(subject)) return { detected: false };
         if (!recipientMatch) return { detected: false };
-        const status = source.match(/Status\s*:\s*([245]\.\d\.\d)/i);
-        const type = status && status[1].startsWith('5.') ? 'hard_bounce' : (status && status[1].startsWith('4.') ? 'soft_bounce' : 'soft_bounce');
+        const status = source.match(/Status\s*:\s*([245]\.\d{1,3}\.\d{1,3})/i);
+        const type = status && status[1].startsWith('5.') ? classifyFailure(new Error(status[1] + ' ' + source.slice(0, 2000))) : 'soft_bounce';
+        if (type === 'failure') {
+            this._recordResult([recipientMatch[1]], 'failure');
+            return { detected: true, email: normalizeEmail(recipientMatch[1]), type: 'failure', suppressed: false, source: 'inbound-dsn' };
+        }
         return Object.assign({ detected: true }, this.reportFeedback({ email: recipientMatch[1], type, reason: 'Detected from inbound delivery-status notification', source: 'inbound-dsn' }));
     }
 

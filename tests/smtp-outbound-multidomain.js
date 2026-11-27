@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { buildOutboundMessage, resolveDkimSigning, domainOf } = require('../apps/emails/core/smtp-outbound');
+const { buildOutboundMessage, resolveDkimSigning, domainOf, allRecipientsRejectedError } = require('../apps/emails/core/smtp-outbound');
 
 function normalizeCrlf(value) {
     return String(value == null ? '' : value).replace(/\r?\n/g, '\r\n');
@@ -81,6 +81,15 @@ function verifySignedMessage(raw, publicKey) {
 }
 
 (async () => {
+    const rejected = allRecipientsRejectedError('mx.example.net', [
+        { recipient: 'bad@example.net', code: 554, response: '554 5.7.1 policy rejection\r\nInjected: ignored' },
+    ]);
+    assert.equal(rejected.responseCode, 554);
+    assert.equal(rejected.smtpCode, 554);
+    assert.deepEqual(rejected.rejected.map((item) => item.code), [554]);
+    assert.match(rejected.message, /554 5\.7\.1 policy rejection/);
+    assert.equal(rejected.message.includes('\n'), false, 'SMTP diagnostics must not inject log lines');
+
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-dkim-nodemailer-'));
     try {
         const domains = ['social-browser.com', 'egytag.com'];

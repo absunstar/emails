@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createEmailDeliverabilityEngine } = require('../apps/emails/core/deliverability-engine');
+const { createEmailDeliverabilityEngine, classifyFailure } = require('../apps/emails/core/deliverability-engine');
 const { createEmailService } = require('../apps/emails/core/email-service');
 const { TOOLS, SERVER_INSTRUCTIONS } = require('../apps/emails/mcp-server');
 
@@ -48,6 +48,42 @@ const { TOOLS, SERVER_INSTRUCTIONS } = require('../apps/emails/mcp-server');
     });
     assert.equal(dsn.detected, true);
     assert.equal(engine.getSuppression('bounced@example.org').type, 'hard_bounce');
+
+    assert.equal(classifyFailure(new Error('550 5.1.1 user unknown')), 'hard_bounce');
+    assert.equal(classifyFailure(new Error('554 5.7.1 sender blocked by policy')), 'failure');
+    assert.equal(classifyFailure({ message: 'All recipients rejected [554]', rejected: [{ code: 554, response: '554 5.7.26 unauthenticated sender' }] }), 'failure');
+    assert.equal(classifyFailure(new Error('451 4.7.1 greylisting, retry later')), 'soft_bounce');
+    assert.equal(classifyFailure(new Error('554 recipient address rejected')), 'hard_bounce', 'unknown permanent rejection remains conservatively blocked');
+
+    const policyEngine = createEmailDeliverabilityEngine({ baseDir: path.join(root, 'policy-deliverability') });
+    const policyResult = policyEngine.recordFailure(['policy@example.net'], new Error('554 5.7.1 rejected by policy'));
+    assert.equal(policyResult.type, 'failure');
+    assert.equal(policyEngine.getSuppression('policy@example.net'), null, 'policy rejection must not mark a valid address nonexistent');
+    assert.equal(policyEngine.status().global.failed, 1, 'policy rejection still counts toward failure circuit');
+
+    const policyDsn = policyEngine.ingestFeedback({
+        from: 'MAILER-DAEMON@example.net',
+        subject: 'Delivery Status Notification (Failure)',
+        text: 'Final-Recipient: rfc822; policy-dsn@example.net\nStatus: 5.7.1\nDiagnostic-Code: smtp; 554 rejected as spam',
+    });
+    assert.equal(policyDsn.detected, true);
+    assert.equal(policyDsn.type, 'failure');
+    assert.equal(policyDsn.suppressed, false);
+    assert.equal(policyEngine.getSuppression('policy-dsn@example.net'), null);
+    assert.equal(policyEngine.status().global.failed, 2);
+
+    const mixedResult = policyEngine.recordFailure(['unknown@example.org', 'blocked@example.org'], {
+        message: 'All recipients rejected [550], [554]',
+        rejected: [
+            { recipient: 'unknown@example.org', code: 550, response: '550 5.1.1 user unknown' },
+            { recipient: 'blocked@example.org', code: 554, response: '554 5.7.1 sender policy rejection' },
+        ],
+    });
+    assert.equal(mixedResult.type, 'mixed');
+    assert.equal(policyEngine.getSuppression('unknown@example.org').type, 'hard_bounce');
+    assert.equal(policyEngine.getSuppression('blocked@example.org'), null);
+    assert.equal(policyEngine.status().global.hardBounces, 1);
+    assert.equal(policyEngine.status().global.failed, 4);
 
     const sendRoot = path.join(root, 'service');
     const serviceEngine = createEmailDeliverabilityEngine({ baseDir: path.join(root, 'service-deliverability') });

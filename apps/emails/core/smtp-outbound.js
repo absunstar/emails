@@ -218,8 +218,27 @@ function expect(reply, min, max, step) {
     if (reply.code < min || reply.code > max) {
         const error = new Error('SMTP ' + step + ' failed: ' + reply.text);
         error.smtpCode = reply.code;
+        error.responseCode = reply.code;
+        error.response = reply.text;
         throw error;
     }
+}
+
+function sanitizedSmtpDiagnostic(value) {
+    return String(value || '').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
+function allRecipientsRejectedError(host, rejected) {
+    const error = new Error('All recipients rejected by ' + host + ': ' + rejected.map((item) =>
+        item.recipient + ' [' + item.code + '] ' + sanitizedSmtpDiagnostic(item.response)
+    ).join(', '));
+    error.rejected = rejected;
+    if (rejected.length === 1) {
+        error.responseCode = rejected[0].code;
+        error.smtpCode = rejected[0].code;
+        error.response = rejected[0].response;
+    }
+    return error;
 }
 
 async function connectTcp(host, port, timeoutMs, ipFamily) {
@@ -306,9 +325,7 @@ async function smtpConversation(host, envelopeFrom, recipients, raw, options, sk
             else rejected.push({ recipient, code: reply.code, response: reply.text });
         }
         if (!accepted.length) {
-            const error = new Error('All recipients rejected by ' + host + ': ' + rejected.map((r) => r.recipient + ' [' + r.code + ']').join(', '));
-            error.rejected = rejected;
-            throw error;
+            throw allRecipientsRejectedError(host, rejected);
         }
 
         writeLine(socket, 'DATA');
@@ -429,4 +446,5 @@ module.exports = {
     buildOutboundMessage,
     resolveDkimSigning,
     domainOf,
+    allRecipientsRejectedError,
 };

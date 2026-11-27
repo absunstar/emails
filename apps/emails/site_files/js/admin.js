@@ -968,6 +968,9 @@
                 ['Warm-up daily limit', Number(status.warmup?.currentDailyLimit || 0).toLocaleString()],
                 ['Hard bounces', Number(global.hardBounces || 0).toLocaleString()],
                 ['Complaints', Number(global.complaints || 0).toLocaleString()],
+                ['Recent send sample', Number(global.rolling?.sample || 0).toLocaleString() + ' / ' + Number(global.rolling?.sampleTarget || 1000).toLocaleString()],
+                ['Recent hard-bounce rate', Number(global.rolling?.hardBounceRatePercent || 0).toFixed(2) + '%'],
+                ['Adaptive health', String(global.health || 'healthy') + (global.cautionPerHour ? ' · max ' + Number(global.cautionPerHour) + '/h' : '')],
             ];
             summary.innerHTML = items.map((item) => '<div><small>' + item[0] + '</small><strong>' + item[1] + '</strong></div>').join('');
         }
@@ -1013,7 +1016,12 @@
             numberField('Growth % / day', 'warmup.growthPercentPerDay', config.warmup?.growthPercentPerDay || 0),
             numberField('Warm-up max / day', 'warmup.maxPerDay', config.warmup?.maxPerDay || 0),
             checkField('Circuit breaker enabled', 'circuitBreaker.enabled', config.circuitBreaker?.enabled !== false),
-            numberField('Minimum sample', 'circuitBreaker.minSample', config.circuitBreaker?.minSample || 0),
+            numberField('Warning sample', 'circuitBreaker.minSample', config.circuitBreaker?.minSample || 50),
+            numberField('Confidence sample', 'circuitBreaker.confidenceMinSample', config.circuitBreaker?.confidenceMinSample || 250),
+            numberField('Rolling result window', 'circuitBreaker.rollingSampleSize', config.circuitBreaker?.rollingSampleSize || 1000),
+            numberField('Caution max / hour', 'circuitBreaker.cautionPerHour', config.circuitBreaker?.cautionPerHour || 12),
+            numberField('Early emergency hard bounce %', 'circuitBreaker.emergencyHardBounceRatePercent', config.circuitBreaker?.emergencyHardBounceRatePercent || 15, '0.01'),
+            numberField('Early emergency failures %', 'circuitBreaker.emergencyFailureRatePercent', config.circuitBreaker?.emergencyFailureRatePercent || 40, '0.01'),
             numberField('Hard bounce threshold %', 'circuitBreaker.hardBounceRatePercent', config.circuitBreaker?.hardBounceRatePercent || 0, '0.01'),
             numberField('Complaint threshold %', 'circuitBreaker.complaintRatePercent', config.circuitBreaker?.complaintRatePercent || 0, '0.01'),
             numberField('Failure threshold %', 'circuitBreaker.failureRatePercent', config.circuitBreaker?.failureRatePercent || 0, '0.01'),

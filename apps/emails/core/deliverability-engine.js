@@ -109,6 +109,11 @@ function defaultConfig() {
         circuitBreaker: {
             enabled: true,
             minSample: 50,
+            confidenceMinSample: 250,
+            rollingSampleSize: 1000,
+            cautionPerHour: 12,
+            emergencyHardBounceRatePercent: 15,
+            emergencyFailureRatePercent: 40,
             hardBounceRatePercent: 5,
             complaintRatePercent: 0.3,
             failureRatePercent: 20,
@@ -156,6 +161,11 @@ function sanitizeConfig(input, fallback) {
     const circuit = source.circuitBreaker && typeof source.circuitBreaker === 'object' ? source.circuitBreaker : {};
     base.circuitBreaker.enabled = booleanValue(circuit.enabled, base.circuitBreaker.enabled);
     base.circuitBreaker.minSample = boundedNumber(circuit.minSample, base.circuitBreaker.minSample, 10, 1000000);
+    base.circuitBreaker.confidenceMinSample = Math.max(base.circuitBreaker.minSample, boundedNumber(circuit.confidenceMinSample, base.circuitBreaker.confidenceMinSample, 50, 1000000));
+    base.circuitBreaker.rollingSampleSize = Math.max(base.circuitBreaker.confidenceMinSample, boundedNumber(circuit.rollingSampleSize, base.circuitBreaker.rollingSampleSize, 250, 10000));
+    base.circuitBreaker.cautionPerHour = boundedNumber(circuit.cautionPerHour, base.circuitBreaker.cautionPerHour, 1, 1000);
+    base.circuitBreaker.emergencyHardBounceRatePercent = Math.max(0.01, Math.min(100, Number.isFinite(Number(circuit.emergencyHardBounceRatePercent)) ? Number(circuit.emergencyHardBounceRatePercent) : base.circuitBreaker.emergencyHardBounceRatePercent));
+    base.circuitBreaker.emergencyFailureRatePercent = Math.max(0.01, Math.min(100, Number.isFinite(Number(circuit.emergencyFailureRatePercent)) ? Number(circuit.emergencyFailureRatePercent) : base.circuitBreaker.emergencyFailureRatePercent));
     base.circuitBreaker.hardBounceRatePercent = Math.max(0.01, Math.min(100, Number.isFinite(Number(circuit.hardBounceRatePercent)) ? Number(circuit.hardBounceRatePercent) : base.circuitBreaker.hardBounceRatePercent));
     base.circuitBreaker.complaintRatePercent = Math.max(0.01, Math.min(100, Number.isFinite(Number(circuit.complaintRatePercent)) ? Number(circuit.complaintRatePercent) : base.circuitBreaker.complaintRatePercent));
     base.circuitBreaker.failureRatePercent = Math.max(0.01, Math.min(100, Number.isFinite(Number(circuit.failureRatePercent)) ? Number(circuit.failureRatePercent) : base.circuitBreaker.failureRatePercent));
@@ -172,7 +182,15 @@ function sanitizeConfig(input, fallback) {
 }
 
 function blankCounter() {
-    return { hourKey: '', hourAttempts: 0, dayKey: '', dayAttempts: 0, sent: 0, failed: 0, hardBounces: 0, softBounces: 0, complaints: 0, unsubscribes: 0, lastAttemptAt: null, lastSentAt: null, circuitOpenUntil: null, circuitReason: '' };
+    return { hourKey: '', hourAttempts: 0, dayKey: '', dayAttempts: 0, sent: 0, failed: 0, hardBounces: 0, softBounces: 0, complaints: 0, confirmedComplaints: 0, unsubscribes: 0, lastAttemptAt: null, lastSentAt: null, circuitOpenUntil: null, circuitReason: '', recentResults: '', recentTotal: 0, recentFeedbackHard: [] };
+}
+
+function wilsonLowerPercent(successes, sample, z = 1.96) {
+    if (!sample) return 0;
+    const n = Math.max(1, Number(sample));
+    const p = Math.max(0, Math.min(1, Number(successes) / n));
+    const factor = 1 + (z * z / n);
+    return Math.max(0, (p + z * z / (2 * n) - z * Math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / factor) * 100;
 }
 
 function defaultState() {
@@ -233,7 +251,29 @@ class EmailDeliverabilityEngine {
         return container[key];
     }
 
+    _ensureRecent(counter) {
+        const limit = this.config.circuitBreaker.rollingSampleSize;
+        if (typeof counter.recentResults !== 'string') {
+            // Existing deployments only persisted aggregate daily counts. Seed
+            // an approximate initial window once, without rewriting historical
+            // suppressions or claiming we know the chronological order.
+            const attempts = Math.max(0, Math.min(limit, Math.floor(Number(counter.dayAttempts) || 0)));
+            const hard = Math.min(attempts, Math.max(0, Math.floor(Number(counter.hardBounces) || 0)));
+            const soft = Math.min(attempts - hard, Math.max(0, Math.floor(Number(counter.softBounces) || 0)));
+            const failed = Math.min(attempts - hard - soft, Math.max(0, Math.floor(Number(counter.failed) || 0) - hard - soft));
+            const sent = Math.min(attempts - hard - soft - failed, Math.max(0, Math.floor(Number(counter.sent) || 0)));
+            counter.recentResults = 's'.repeat(sent) + 'f'.repeat(failed) + 'b'.repeat(soft) + 'h'.repeat(hard);
+            counter.recentSeededFromDaily = counter.recentResults.length > 0;
+        }
+        if (counter.recentResults.length > limit) counter.recentResults = counter.recentResults.slice(-limit);
+        if (!Number.isSafeInteger(counter.recentTotal) || counter.recentTotal < counter.recentResults.length) counter.recentTotal = counter.recentResults.length;
+        if (!Array.isArray(counter.recentFeedbackHard)) counter.recentFeedbackHard = [];
+        const oldest = counter.recentTotal - counter.recentResults.length;
+        counter.recentFeedbackHard = counter.recentFeedbackHard.filter((index) => Number.isSafeInteger(index) && index >= oldest && index <= counter.recentTotal).slice(-limit);
+    }
+
     _resetCounter(counter, now) {
+        this._ensureRecent(counter);
         const h = hourKey(now);
         const d = dayKey(now);
         if (counter.hourKey !== h) {
@@ -248,6 +288,7 @@ class EmailDeliverabilityEngine {
             counter.hardBounces = 0;
             counter.softBounces = 0;
             counter.complaints = 0;
+            counter.confirmedComplaints = 0;
             counter.unsubscribes = 0;
         }
     }
@@ -279,26 +320,91 @@ class EmailDeliverabilityEngine {
         return (Number(value || 0) / Number(attempts || 1)) * 100;
     }
 
+    _appendRecent(counter, kind, count) {
+        this._ensureRecent(counter);
+        const code = kind === 'sent' ? 's' : kind === 'hard_bounce' ? 'h' : kind === 'soft_bounce' ? 'b' : 'f';
+        const amount = Math.max(1, Math.floor(Number(count) || 1));
+        counter.recentResults = (counter.recentResults + code.repeat(Math.min(amount, this.config.circuitBreaker.rollingSampleSize))).slice(-this.config.circuitBreaker.rollingSampleSize);
+        counter.recentTotal += amount;
+        this._ensureRecent(counter);
+    }
+
+    _rollingSummary(counter) {
+        this._ensureRecent(counter);
+        const recent = counter.recentResults;
+        const sample = recent.length;
+        const transportHard = (recent.match(/h/g) || []).length;
+        const hardBounces = Math.min(sample, transportHard + counter.recentFeedbackHard.length);
+        const failed = sample - (recent.match(/s/g) || []).length;
+        return {
+            sample, sampleTarget: this.config.circuitBreaker.rollingSampleSize,
+            hardBounces, failed, complaintsToday: Number(counter.complaints || 0),
+            hardBounceRatePercent: this._ratePercent(hardBounces, sample),
+            failureRatePercent: this._ratePercent(failed, sample),
+            hardBounceLower95Percent: wilsonLowerPercent(hardBounces, sample),
+            failureLower95Percent: wilsonLowerPercent(failed, sample),
+            seededFromDaily: !!counter.recentSeededFromDaily,
+        };
+    }
+
+    _assessment(counter) {
+        const cfg = this.config.circuitBreaker;
+        const rolling = this._rollingSummary(counter);
+        const { sample, hardBounces, failed, hardBounceRatePercent: hardRate, failureRatePercent: failureRate } = rolling;
+        const warning = sample >= cfg.minSample && (hardRate >= cfg.hardBounceRatePercent || failureRate >= cfg.failureRatePercent);
+        const enoughEvidence = sample >= cfg.confidenceMinSample;
+        const hardEmergency = sample >= cfg.minSample && hardBounces >= 5 && hardRate >= cfg.emergencyHardBounceRatePercent;
+        const failureEmergency = sample >= cfg.minSample && failed >= 10 && failureRate >= cfg.emergencyFailureRatePercent;
+        let reason = '';
+        if (Number(counter.confirmedComplaints || 0) > 0) reason = 'Confirmed spam complaint';
+        else if ((enoughEvidence || hardEmergency) && rolling.hardBounceLower95Percent >= cfg.hardBounceRatePercent) reason = 'hard-bounce 95% lower bound ' + rolling.hardBounceLower95Percent.toFixed(2) + '% exceeds ' + cfg.hardBounceRatePercent + '%';
+        else if ((enoughEvidence || failureEmergency) && rolling.failureLower95Percent >= cfg.failureRatePercent) reason = 'failure 95% lower bound ' + rolling.failureLower95Percent.toFixed(2) + '% exceeds ' + cfg.failureRatePercent + '%';
+        return { rolling, warning, reason };
+    }
+
     _maybeOpenCircuit(counter, label, now) {
         const cfg = this.config.circuitBreaker;
         if (!cfg.enabled) return;
-        const attempts = Number(counter.dayAttempts || 0);
-        if (attempts < cfg.minSample) return;
-        const hardBounceRate = this._ratePercent(counter.hardBounces, attempts);
-        const complaintRate = this._ratePercent(counter.complaints, attempts);
-        const failureRate = this._ratePercent(counter.failed, attempts);
-        let reason = '';
-        if (complaintRate >= cfg.complaintRatePercent) reason = label + ' complaint rate reached ' + complaintRate.toFixed(2) + '%';
-        else if (hardBounceRate >= cfg.hardBounceRatePercent) reason = label + ' hard-bounce rate reached ' + hardBounceRate.toFixed(2) + '%';
-        else if (failureRate >= cfg.failureRatePercent) reason = label + ' failure rate reached ' + failureRate.toFixed(2) + '%';
+        const reason = this._assessment(counter).reason;
         if (reason) {
             counter.circuitOpenUntil = new Date(now + cfg.pauseMinutes * 60000).toISOString();
-            counter.circuitReason = reason;
+            counter.circuitReason = label + ': ' + reason;
         }
+    }
+
+    _cautionDecision(counter, label, now, cost = 1) {
+        if (!this.config.circuitBreaker.enabled || !this._assessment(counter).warning) return null;
+        const limit = this.config.circuitBreaker.cautionPerHour;
+        if (cost > limit) return { allowed: false, code: 'DELIVERABILITY_CAUTION_BATCH_TOO_LARGE', reason: label + ' caution mode requires smaller batches', permanent: true };
+        if (Number(counter.hourAttempts || 0) + cost > limit) {
+            const nextHour = Date.parse(new Date(now).toISOString().slice(0, 13) + ':00:00.000Z') + 3600000;
+            return { allowed: false, code: 'DELIVERABILITY_CAUTION_PACING', reason: label + ' reached the adaptive caution hourly limit', retryAfterMs: Math.max(1000, nextHour - now), permanent: false };
+        }
+        const previous = Date.parse(counter.lastAttemptAt || '');
+        if (!Number.isFinite(previous)) return null;
+        const wait = Math.ceil(3600000 / this.config.circuitBreaker.cautionPerHour) - (now - previous);
+        if (wait <= 0) return null;
+        return { allowed: false, code: 'DELIVERABILITY_CAUTION_PACING', reason: label + ' is in adaptive caution mode', retryAfterMs: wait, permanent: false };
+    }
+
+    _publicHealth(counter, now) {
+        this._circuitDecision(counter, 'Delivery', now);
+        const assessment = this._assessment(counter);
+        const paused = !!counter.circuitOpenUntil;
+        return { health: paused ? 'paused' : assessment.warning ? 'warning' : 'healthy', rolling: assessment.rolling, cautionPerHour: !paused && assessment.warning ? this.config.circuitBreaker.cautionPerHour : null };
     }
 
     _circuitDecision(counter, label, now) {
         if (!this.config.circuitBreaker.enabled || !counter.circuitOpenUntil) return null;
+        // Re-evaluate only old percentage-based pauses after upgrading from
+        // the fixed 50-sample breaker. A small, inconclusive sample moves to
+        // caution pacing; a severe signal or any complaint-based pause stays.
+        if (/\b(?:hard-bounce|failure) rate reached\b/.test(String(counter.circuitReason || '')) && !this._assessment(counter).reason) {
+            counter.circuitOpenUntil = null;
+            counter.circuitReason = '';
+            counter.lastAdaptiveReconciliationAt = new Date(now).toISOString();
+            return null;
+        }
         const until = Date.parse(counter.circuitOpenUntil);
         if (!Number.isFinite(until) || until <= now) {
             counter.circuitOpenUntil = null;
@@ -408,6 +514,8 @@ class EmailDeliverabilityEngine {
         const globalCircuit = this._circuitDecision(global, 'Global', now);
         if (globalCircuit) return globalCircuit;
         const cost = list.length;
+        const globalCaution = this._cautionDecision(global, 'Global', now, cost);
+        if (globalCaution) return globalCaution;
         const warmupDailyLimit = this._warmupDailyLimit(now);
         if (global.hourAttempts + cost > this.config.global.perHour) {
             const nextHour = Date.parse(new Date(now).toISOString().slice(0, 13) + ':00:00.000Z') + 3600000;
@@ -428,12 +536,16 @@ class EmailDeliverabilityEngine {
             this._resetCounter(domainCounter, now);
             const domainCircuit = this._circuitDecision(domainCounter, 'Domain ' + domain, now);
             if (domainCircuit) return Object.assign({ domain }, domainCircuit);
+            const domainCaution = this._cautionDecision(domainCounter, 'Domain ' + domain, now, emails.length);
+            if (domainCaution) return Object.assign({ domain }, domainCaution);
             const providerName = this._providerForDomain(domain);
             const providerCfg = this._providerConfig(providerName);
             const providerCounter = this._counter(this.state.providers, providerName);
             this._resetCounter(providerCounter, now);
             const providerCircuit = this._circuitDecision(providerCounter, 'Provider ' + providerName, now);
             if (providerCircuit) return Object.assign({ provider: providerName }, providerCircuit);
+            const providerCaution = this._cautionDecision(providerCounter, 'Provider ' + providerName, now, emails.length);
+            if (providerCaution) return Object.assign({ provider: providerName }, providerCaution);
             const domainCost = emails.length;
             if (domainCounter.hourAttempts + domainCost > this.config.domain.perHour) {
                 return { allowed: false, code: 'DELIVERABILITY_DOMAIN_HOURLY_LIMIT', reason: 'Per-domain hourly limit reached for ' + domain, retryAfterMs: 3600000, permanent: false, domain };
@@ -495,6 +607,7 @@ class EmailDeliverabilityEngine {
                 if (kind === 'hard_bounce') counter.hardBounces += amount;
                 if (kind === 'soft_bounce') counter.softBounces += amount;
             }
+            this._appendRecent(counter, kind, amount);
         };
         apply(global, Math.max(1, list.length));
         for (const [domain, emails] of grouped.entries()) apply(this._counter(this.state.domains, domain || 'unknown'), emails.length);
@@ -555,8 +668,18 @@ class EmailDeliverabilityEngine {
             if (type === 'delivered') counter.sent += 1;
             else if (type === 'hard_bounce') { counter.failed += 1; counter.hardBounces += 1; }
             else if (type === 'soft_bounce') { counter.failed += 1; counter.softBounces += 1; }
-            else if (type === 'complaint') counter.complaints += 1;
+            else if (type === 'complaint') {
+                counter.complaints += 1;
+                // Inbound ARF text is unauthenticated, so it must not be able to
+                // freeze the entire sender through a forged single message.
+                if (String(args.source || '') !== 'inbound-arf') counter.confirmedComplaints = Number(counter.confirmedComplaints || 0) + 1;
+            }
             else if (type === 'unsubscribe') counter.unsubscribes += 1;
+            if (type === 'hard_bounce') {
+                this._ensureRecent(counter);
+                counter.recentFeedbackHard.push(counter.recentTotal);
+                this._ensureRecent(counter);
+            }
         }
         if (type === 'hard_bounce' || type === 'complaint' || type === 'unsubscribe') this.addSuppression(email, type, args.reason || '', args.source || 'feedback', args.organizationId);
         this._maybeOpenCircuit(global, 'Global', now);
@@ -611,18 +734,21 @@ class EmailDeliverabilityEngine {
         const now = Date.now();
         this._resetCounter(this.state.global, now);
         const global = clone(this.state.global);
+        Object.assign(global, this._publicHealth(this.state.global, now));
+        global.circuitOpenUntil = this.state.global.circuitOpenUntil;
+        global.circuitReason = this.state.global.circuitReason;
+        delete global.recentResults;
+        delete global.recentFeedbackHard;
         const warmupDailyLimit = this._warmupDailyLimit(now);
         const domains = Object.entries(this.state.domains || {}).map(([domain, counter]) => {
             this._resetCounter(counter, now);
-            const attempts = Math.max(1, Number(counter.dayAttempts || 0));
-            const health = counter.circuitOpenUntil ? 'paused' : (counter.complaints / attempts * 100 >= this.config.circuitBreaker.complaintRatePercent * 0.7 || counter.hardBounces / attempts * 100 >= this.config.circuitBreaker.hardBounceRatePercent * 0.7 ? 'warning' : 'healthy');
-            return { domain, provider: this._providerForDomain(domain), health, hourAttempts: counter.hourAttempts, dayAttempts: counter.dayAttempts, sent: counter.sent, failed: counter.failed, hardBounces: counter.hardBounces, softBounces: counter.softBounces, complaints: counter.complaints, unsubscribes: counter.unsubscribes, hardBounceRatePercent: this._ratePercent(counter.hardBounces, counter.dayAttempts), complaintRatePercent: this._ratePercent(counter.complaints, counter.dayAttempts), failureRatePercent: this._ratePercent(counter.failed, counter.dayAttempts), circuitOpenUntil: counter.circuitOpenUntil, circuitReason: counter.circuitReason };
+            const health = this._publicHealth(counter, now);
+            return { domain, provider: this._providerForDomain(domain), ...health, hourAttempts: counter.hourAttempts, dayAttempts: counter.dayAttempts, sent: counter.sent, failed: counter.failed, hardBounces: counter.hardBounces, softBounces: counter.softBounces, complaints: counter.complaints, unsubscribes: counter.unsubscribes, hardBounceRatePercent: this._ratePercent(counter.hardBounces, counter.dayAttempts), complaintRatePercent: this._ratePercent(counter.complaints, counter.dayAttempts), failureRatePercent: this._ratePercent(counter.failed, counter.dayAttempts), circuitOpenUntil: counter.circuitOpenUntil, circuitReason: counter.circuitReason };
         }).sort((a, b) => b.dayAttempts - a.dayAttempts).slice(0, 100);
         const providers = Object.entries(this.state.providers || {}).map(([provider, counter]) => {
             this._resetCounter(counter, now);
-            const attempts = Math.max(1, Number(counter.dayAttempts || 0));
-            const health = counter.circuitOpenUntil ? 'paused' : (counter.complaints / attempts * 100 >= this.config.circuitBreaker.complaintRatePercent * 0.7 || counter.hardBounces / attempts * 100 >= this.config.circuitBreaker.hardBounceRatePercent * 0.7 ? 'warning' : 'healthy');
-            return { provider, health, hourAttempts: counter.hourAttempts, dayAttempts: counter.dayAttempts, sent: counter.sent, failed: counter.failed, hardBounces: counter.hardBounces, softBounces: counter.softBounces, complaints: counter.complaints, unsubscribes: counter.unsubscribes, hardBounceRatePercent: this._ratePercent(counter.hardBounces, counter.dayAttempts), complaintRatePercent: this._ratePercent(counter.complaints, counter.dayAttempts), failureRatePercent: this._ratePercent(counter.failed, counter.dayAttempts), circuitOpenUntil: counter.circuitOpenUntil, circuitReason: counter.circuitReason };
+            const health = this._publicHealth(counter, now);
+            return { provider, ...health, hourAttempts: counter.hourAttempts, dayAttempts: counter.dayAttempts, sent: counter.sent, failed: counter.failed, hardBounces: counter.hardBounces, softBounces: counter.softBounces, complaints: counter.complaints, unsubscribes: counter.unsubscribes, hardBounceRatePercent: this._ratePercent(counter.hardBounces, counter.dayAttempts), complaintRatePercent: this._ratePercent(counter.complaints, counter.dayAttempts), failureRatePercent: this._ratePercent(counter.failed, counter.dayAttempts), circuitOpenUntil: counter.circuitOpenUntil, circuitReason: counter.circuitReason };
         }).sort((a, b) => b.dayAttempts - a.dayAttempts);
         this._saveState();
         return {
@@ -651,4 +777,5 @@ module.exports = {
     normalizeEmails,
     domainOf,
     classifyFailure,
+    wilsonLowerPercent,
 };

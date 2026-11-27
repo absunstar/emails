@@ -242,6 +242,7 @@ const { createEmailCampaignEngine } = require('../apps/emails/core/email-campaig
   // ambiguous network errors are never blindly requeued.
   for (const [code, retry, permanent, expected] of [
     ['DELIVERABILITY_PROVIDER_HOURLY_LIMIT', 3600000, false, 'pending'],
+    ['DELIVERABILITY_CAUTION_PACING', 300000, false, 'pending'],
     ['DELIVERABILITY_SUPPRESSED', 0, true, 'failed'],
     ['ETIMEDOUT', 0, false, 'failed'],
   ]) {
